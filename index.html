@@ -650,7 +650,8 @@ function renderAdd(){
   <div class="tw"><table><tr><th>Parameter</th><th>Value</th><th>Unit</th><th>Range</th>${m!=='icp'?`<th>${m==='hanna'?'Checker / model':'Kit type'}</th>`:''}</tr>`;
   keys.forEach(k=>{const r=rng(k);
     const kv=ADD.kit[k]!==undefined?ADD.kit[k]:(S.settings.lastKit[m+':'+k]||'');
-    h+=`<tr><td>${esc(r.n)}</td><td><input type="number" inputmode="decimal" step="any" id="v_${k}" value="${esc(ADD.vals[k]||'')}" oninput="flagIn(this,'${k}')"></td><td>${esc(r.u)}</td><td class="note">${rangeTxt(k)}</td>
+    const hAlk=(k==='Alk'&&m==='hanna');
+    h+=`<tr><td>${esc(r.n)}</td><td><input type="number" inputmode="decimal" step="any" id="v_${k}" value="${esc(ADD.vals[k]||'')}" oninput="flagIn(this,'${k}')">${hAlk?'<div class="note" id="alkconv" style="margin-top:3px"></div>':''}</td><td>${hAlk?`<select id="alkU" onchange="setAlkU(this.value)"><option value="dkh" ${alkU()==='dkh'?'selected':''}>dKH</option><option value="ppm" ${alkU()==='ppm'?'selected':''}>ppm</option></select>`:esc(r.u)}</td><td class="note">${rangeTxt(k)}</td>
     ${m!=='icp'?`<td><input id="k_${k}" list="dl_${k}" value="${esc(kv)}" placeholder="${m==='hanna'?'e.g. '+esc(HANNA[k]||'Hanna checker'):'e.g. Salifert KH/Alk'}" style="width:220px"><datalist id="dl_${k}">${dl(k)}</datalist></td>`:''}</tr>`});
   h+=`</table></div>
   <div class="row" style="margin-top:10px"><label>Add another parameter<select id="a_more" onchange="grabAdd();if(this.value){ADD.extra.push(this.value)}renderAdd()"><option value="">Select…</option>${PARAMS.filter(p=>!keys.includes(p.k)).map(p=>`<option value="${p.k}">${esc(p.n)} (${p.g})</option>`).join('')}</select></label>
@@ -659,14 +660,22 @@ function renderAdd(){
   $('#tab-add').innerHTML=h;
   keys.forEach(k=>{const i=$('#v_'+k);if(i&&i.value)flagIn(i,k)});
 }
-function flagIn(el,k){const v=parseFloat(el.value);el.className=isNaN(v)?'':'in-'+statusOf(k,v)}
+const PPM_PER_DKH=17.857; /* 1 dKH = 17.857 ppm (mg/L as CaCO3) */
+const alkU=()=>S.settings.alkU==='ppm'?'ppm':'dkh';
+function alkUse(m){return m==='hanna'&&alkU()==='ppm'}
+function setAlkU(u){S.settings.alkU=u;save();grabAdd();renderAdd()}
+function inVal(k,raw){const v=parseFloat(raw);if(isNaN(v))return v;return(k==='Alk'&&alkUse(ADD.m))?v/PPM_PER_DKH:v}
+function flagIn(el,k){const v=inVal(k,el.value);el.className=isNaN(v)?'':'in-'+statusOf(k,v);
+  if(k==='Alk'&&ADD.m==='hanna'){const c=$('#alkconv');if(c)c.textContent=(!isNaN(v)&&alkUse('hanna'))?'= '+v.toFixed(2)+' dKH':''}}
 function saveAdd(){
   grabAdd();const ts=ADD.ts;if(isNaN(ts))return toast('Pick a date and time');
   let n=0;
   addKeys().forEach(k=>{
-    const raw=ADD.vals[k];if(raw===undefined||raw==='')return;const v=parseFloat(raw);if(isNaN(v))return;
+    const raw=ADD.vals[k];if(raw===undefined||raw==='')return;const v0=parseFloat(raw);if(isNaN(v0))return;
+    const conv=(k==='Alk'&&alkUse(ADD.m));const v=conv?Math.round(v0/PPM_PER_DKH*100)/100:v0;
     const dev=ADD.m==='icp'?(ADD.prov||''):(ADD.kit[k]||'');
-    S.readings.push({id:uid(),ts,p:k,v,m:ADD.m,dev,note:ADD.note||''});
+    const nt=[ADD.note||'',conv?`Entered as ${v0} ppm`:''].filter(Boolean).join(' · ');
+    S.readings.push({id:uid(),ts,p:k,v,m:ADD.m,dev,note:nt});
     if(dev&&ADD.m!=='icp'){S.settings.lastKit[ADD.m+':'+k]=dev;const L=S.settings.kits[ADD.m]=S.settings.kits[ADD.m]||[];if(!L.includes(dev))L.push(dev)}
     n++;
   });
