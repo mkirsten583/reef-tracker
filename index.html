@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Reef Tracker</title>
-<link rel="apple-touch-icon" sizes="180x180" href="reef-icon-v2.png">
-<link rel="icon" type="image/png" href="reef-icon-v2.png">
+<link rel="apple-touch-icon" sizes="180x180" href="reef-icon-v3.png">
+<link rel="icon" type="image/png" href="reef-icon-v3.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Reef Tracker">
 <meta name="theme-color" content="#1f6fb2">
@@ -122,6 +122,8 @@ button,.btn,select{touch-action:manipulation}
  .wcb-m{display:block;grid-column:1/-1;border-radius:14px;padding:8px 14px;text-align:center}
  .wcb-m .wl{font-size:12px}.wcb-m .wv{font-size:24px;display:inline}.wcb-m .wu{font-size:13px;font-weight:400}.wcb-m .wd{font-size:12px}
 }
+.gate{position:fixed;inset:0;background:var(--bg);z-index:50;display:none;align-items:center;justify-content:center;padding:16px;overflow:auto}.gate.on{display:flex}
+.gatebox{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;max-width:440px;width:100%}.gerr{color:var(--high)}.fr{margin:10px 0}.fr .note{margin-top:4px}
 </style>
 </head>
 <body>
@@ -137,8 +139,9 @@ button,.btn,select{touch-action:manipulation}
 <section id="tab-icp"></section>
 <section id="tab-set"></section>
 </main>
+<div id="gate" class="gate on"><div class="gatebox" id="gatebox"><p class="note">Opening…</p></div></div>
 <div id="toast"></div>
-<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script>
@@ -241,48 +244,81 @@ function load(){
 function saveLocal(){try{localStorage.setItem(LS,JSON.stringify(S))}catch(e){toast('Could not save locally – storage full or blocked')}}
 function save(){
   S.updated=Date.now();saveLocal();
-  if(MS&&ACC){setDirty(true);setSync('pend');clearTimeout(PUSH_T);PUSH_T=setTimeout(()=>cloudPush(),1500)}
+  setDirty(true);if(SB&&USER&&READY){setSync('pend');clearTimeout(PUSH_T);PUSH_T=setTimeout(()=>cloudPush(),1500)}
 }
 
-/* ================= OneDrive sync (Microsoft Graph) ================= */
+/* ================= Supabase (data) + OneDrive (backups only) ================= */
 const CONFIG={
-  CLIENT_ID:'bb503370-4120-42cd-9811-8a2f06a9412f',                       // paste your Azure Application (client) ID here, or enter it in Settings → OneDrive sync
-  FOLDER:'marc.kirsten/Browser Tools/Reef Tracker',// folder inside your OneDrive root (C:\Users\Marc.Kirsten\OneDrive) – created automatically
-  FILE:'reef-data.json',
-  SCOPES:['Files.ReadWrite','User.Read']
+  SB_URL:'https://wdbtaxrkuflttpmjsbio.supabase.co',
+  SB_KEY:'sb_publishable_KLD_TY9p-UfYlIbC0EP1RQ_1a7c8Gss',   // publishable key: safe in a public page because row-level security limits each user to their own rows
+  AUTH_KEY:'reef-sb-auth-v1',
+  TABLE:'reef_docs',DOC:'main',
+  CLIENT_ID:'bb503370-4120-42cd-9811-8a2f06a9412f',          // Azure app, used only for OneDrive backups
+  FOLDER:'marc.kirsten/Browser Tools/Reef Tracker',          // OneDrive folder inside your OneDrive root; backups go in its Backup subfolder
+  OLDFILE:'reef-data.json',                                  // the old OneDrive data file (one-time copy only)
+  SCOPES:['Files.ReadWrite'],
+  MSAL_SRC:'https://cdn.jsdelivr.net/npm/@azure/msal-browser@3/lib/msal-browser.min.js'
 };
+const APP_VER='2026-12-03 · reef tracker v2.0 (Supabase)';
 const IN_FRAME=(()=>{try{return window.self!==window.top}catch(e){return true}})();
 const REDIR=location.href.split('#')[0].split('?')[0].replace(/index\.html$/,'');
-const cid=()=>CONFIG.CLIENT_ID||localStorage.getItem('reefClientId')||'';
-let MS=null,ACC=null,ETAG=null,PUSH_T=null,PUSHING=false;
-const SYNC={s:'off',msg:'',t:null};
+let SB=null,USER=null,REV=0,READY=false,PUSH_T=null,PUSHING=false,PULLING=false,MSI=null,MSACC=null,MSTOK=null,BUSY=false;
+const SYNC={s:'off',msg:'',t:null},BKLOG=[];
+const HINT_KEY='reef_login_hint',MSRET_KEY='reef_ms_return',LASTBK_KEY='reefTracker.lastBackup';
 const isDirty=()=>localStorage.getItem(LS+'.dirty')==='1';
 const setDirty=v=>{try{v?localStorage.setItem(LS+'.dirty','1'):localStorage.removeItem(LS+'.dirty')}catch(e){}};
-function setSync(s,msg){SYNC.s=s;SYNC.msg=msg||'';if(s==='ok')SYNC.t=Date.now();if(s==='err'&&msg)toast('OneDrive: '+msg,9000);drawSync()}
+function sbFail(err){
+  const msg=(err&&(err.message||err.error_description||err.msg))||String(err||'unknown error'),code=err&&(err.code||err.status);
+  if(/invalid login credentials/i.test(msg))return 'That email or password was not accepted.';
+  if(code==='42P01'||code==='PGRST205'||/does not exist|schema cache|could not find the table/i.test(msg))return 'The database table is missing. Run reef-setup.sql in Supabase (SQL Editor) and reload.';
+  if(/failed to fetch|networkerror|load failed/i.test(msg))return 'Could not reach Supabase. Check your connection.';
+  return msg;
+}
+function setSync(s,msg){SYNC.s=s;SYNC.msg=msg||'';if(s==='ok')SYNC.t=Date.now();if(s==='err'&&msg)toast('Cloud: '+msg,9000);drawSync()}
+function drawBox(){if(TAB==='set'&&!EDIT){const c=$('#cloudbox');if(c)c.innerHTML=cloudCardInner()}}
 function drawSync(){
   const el=$('#sync');if(!el)return;
   const tm=SYNC.t?new Date(SYNC.t).toLocaleTimeString('en-AU',{hour:'2-digit',minute:'2-digit'}):'';
-  const m={off:['Local only – set up OneDrive','goSet()'],err:['⚠ '+(SYNC.msg||'Sync problem')+' – retry','cloudNow()'],busy:['☁ Syncing…','cloudNow()'],ok:['☁ Synced '+tm,'cloudNow()'],out:[SYNC.msg||'Sign in to OneDrive','cloudLogin()'],pend:['☁ Saving…','cloudNow()']}[SYNC.s]||['',''];
+  const m={off:['Not signed in','showGate()'],err:['⚠ '+(SYNC.msg||'Sync problem')+' – retry','cloudNow()'],busy:['☁ Syncing…','cloudNow()'],ok:['☁ Saved '+tm,'cloudNow()'],out:['Sign in','showGate()'],pend:['☁ Saving…','cloudNow()']}[SYNC.s]||['',''];
   el.innerHTML=`<button class="btn sec" style="padding:4px 10px;font-size:12px" ${m[1]?`onclick="${m[1]}"`:''}>${esc(m[0])}</button>`+(IN_FRAME?` <a href="${esc(REDIR)}" target="_blank" rel="noopener" style="font-size:12px;white-space:nowrap">Open full page ↗</a>`:'');
-  if(TAB==='set'&&!EDIT){const c=$('#cloudbox');if(c)c.innerHTML=cloudCardInner()}
+  drawBox();
 }
 const goSet=()=>show('set');
-const APP_VER='2026-10-17 folder-guard';
 const FOLDER=()=>(localStorage.getItem('reefFolder')||CONFIG.FOLDER).replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
 const encPath=p=>p.split('/').map(encodeURIComponent).join('/');
-const GP=()=>'https://graph.microsoft.com/v1.0/me/drive/root:/'+encPath(FOLDER())+'/'+encodeURIComponent(CONFIG.FILE);
-function setLoc(j){
-  try{if(j&&j.parentReference&&j.parentReference.path!=null){const p=decodeURIComponent(j.parentReference.path.replace(/^.*?root:/,'').replace(/^\//,''));SYNC.loc=(p?p+'/':'')+(j.name||CONFIG.FILE)}}catch(e){}
+const counts=o=>`${(o.readings||[]).length} readings, ${(o.doses||[]).length} dose entries, ${(o.wc||[]).length} water changes`;
+const normState=R=>({...{readings:[],doses:[],wc:[],del:[],updated:Date.now()},...R,settings:{...DEF_SETTINGS(),...(R.settings||{})},readings:R.readings||[],doses:R.doses||[],wc:R.wc||[],del:R.del||[]});
+
+/* ----- sign-in ----- */
+function showGate(msg){
+  $('#gate').classList.add('on');
+  $('#gatebox').innerHTML=`<h2>🪸 Reef Test Tracker</h2><p class="note">Sign in with the same email and password you use for the other Browser Tools.</p>
+  <form onsubmit="gateLogin(event)"><label>Email<input id="g_em" type="email" autocomplete="username" required style="width:100%"></label>
+  <label style="margin-top:8px">Password<input id="g_pw" type="password" autocomplete="current-password" required style="width:100%"></label>
+  <div class="row" style="margin-top:12px"><button class="btn" id="g_btn">Sign in</button></div></form>
+  <p class="gerr" ${msg?'':'style="display:none"'}>${esc(msg||'')}</p>${IN_FRAME?`<p class="note"><a href="${esc(REDIR)}" target="_blank" rel="noopener">Open the tracker in its own tab ↗</a></p>`:''}`;
 }
-async function token(){
-  try{return (await MS.acquireTokenSilent({scopes:CONFIG.SCOPES,account:ACC})).accessToken}
-  catch(e){
-    const need=(window.msal&&msal.InteractionRequiredAuthError&&e instanceof msal.InteractionRequiredAuthError)||/interaction|login_required|consent|no_tokens|invalid_grant|refresh_token|expired/i.test((e.errorCode||'')+' '+(e.message||''));
-    if(need){const err=new Error('Session expired – tap here to sign in again');err.needLogin=true;throw err}
-    throw e;
-  }
+const hideGate=()=>$('#gate').classList.remove('on');
+function showLoadError(msg){
+  $('#gate').classList.add('on');
+  $('#gatebox').innerHTML=`<h2>Can't open your reef data</h2><p class="gerr">${esc(msg)}</p>
+  <div class="row"><button class="btn" onclick="cloudPull(true)">Try again</button><button class="btn sec" onclick="hideGate()">Use this device's data for now</button></div>
+  <p class="note">Changes made now are kept on this device and saved to the database once it can be reached.</p>`;
 }
-async function gfetch(url,opt={}){const t=await token();return fetch(url,{...opt,headers:{Authorization:'Bearer '+t,...(opt.headers||{})}})}
+async function gateLogin(ev){
+  ev.preventDefault();if(!SB)return;const b=$('#g_btn');b.disabled=true;
+  try{
+    const r=await SB.auth.signInWithPassword({email:$('#g_em').value.trim(),password:$('#g_pw').value});
+    if(r.error)throw r.error;
+    USER=r.data.user;hideGate();await cloudPull(true);
+  }catch(e){showGate(sbFail(e))}
+}
+async function cloudLogout(){
+  try{await SB.auth.signOut()}catch(e){}
+  USER=null;READY=false;REV=0;setSync('off');showGate('');
+}
+
+/* ----- the reef document: one jsonb row, guarded by a revision number ----- */
 function mergeRemote(R,keepLocalSettings){
   const del=new Set([...(S.del||[]),...(R.del||[])]);
   ['readings','doses','wc'].forEach(a=>{
@@ -294,122 +330,272 @@ function mergeRemote(R,keepLocalSettings){
   if(!keepLocalSettings&&R.settings)S.settings={...DEF_SETTINGS(),...R.settings};
 }
 async function cloudPull(first,depth=0){
-  if(!ACC)return;
+  if(!SB||!USER||PULLING)return;
+  PULLING=true;let again=false;
   try{
     setSync('busy');
-    const m=await gfetch(GP());
-    if(m.status===404){ETAG=null;await cloudPush();return}
-    if(!m.ok)throw new Error('OneDrive error '+m.status);
-    const meta=await m.json();setLoc(meta);
-    if(!first&&meta.eTag===ETAG){if(isDirty())await cloudPush();else setSync('ok');return}
-    const u=meta['@microsoft.graph.downloadUrl'];
-    let c=null;
-    if(u){try{c=await fetch(u);if(!c.ok)c=null}catch(e){c=null}}
-    if(!c)c=await gfetch(GP()+':/content');
-    if(!c.ok)throw new Error('Could not read the OneDrive file (HTTP '+c.status+')');
-    const R=await c.json();
-    const dirty=isDirty();
+    const r=await SB.from(CONFIG.TABLE).select('data,rev').eq('key',CONFIG.DOC).maybeSingle();
+    if(r.error)throw r.error;
+    if(!r.data){READY=false;REV=0;setSync('off');showFirstRun();return}
+    const R=r.data.data||{},dirty=isDirty();
+    if(!first&&READY&&r.data.rev===REV&&!dirty){setSync('ok');return}
     const ids=new Set([...(R.readings||[]),...(R.doses||[]),...(R.wc||[])].map(x=>x.id));
     const localOnly=[...S.readings,...S.doses,...S.wc].some(x=>!ids.has(x.id));
-    mergeRemote(R,dirty);ETAG=meta.eTag;saveLocal();
-    if(dirty||localOnly)await cloudPush(depth);else setSync('ok');
+    mergeRemote(R,dirty);REV=r.data.rev;READY=true;saveLocal();hideGate();
+    if(dirty||localOnly)again=true;else setSync('ok');
     if(!['add','icp','wc'].includes(TAB)&&!(TAB==='set'&&EDIT))show(TAB);
-  }catch(e){setSync(e.needLogin?'out':'err',e.message)}
+  }catch(e){setSync('err',sbFail(e));if(!READY)showLoadError(sbFail(e))}
+  finally{PULLING=false}
+  if(again)await cloudPush(depth);
 }
 async function cloudPush(depth=0){
-  if(!ACC||PUSHING)return;PUSHING=true;
+  if(!SB||!USER||!READY||PUSHING)return;
+  PUSHING=true;let retry=false;
   try{
     setSync('busy');
-    if(!ETAG){
-      // Never create the upper folders: only the last folder may be created automatically.
-      const segs=FOLDER().split('/');
-      if(segs.length>1){
-        const parent=segs.slice(0,-1).join('/');
-        const pr=await gfetch('https://graph.microsoft.com/v1.0/me/drive/root:/'+encPath(parent));
-        if(pr.status===404)throw new Error('OneDrive folder "'+parent+'" was not found, so nothing was saved and no folders were created. Check the folder name in Settings → OneDrive sync.');
-        if(!pr.ok)throw new Error('Could not check the OneDrive folder (HTTP '+pr.status+')');
-      }
-    }
-    const headers={'Content-Type':'application/json'};if(ETAG)headers['If-Match']=ETAG;
-    const r=await gfetch(GP()+':/content',{method:'PUT',headers,body:JSON.stringify(S)});
-    if(r.status===412&&depth<2){PUSHING=false;await cloudPull(true,depth+1);return}
-    if(!r.ok)throw new Error('Save to OneDrive failed ('+r.status+')');
-    const j=await r.json();ETAG=j.eTag||ETAG;setLoc(j);setDirty(false);setSync('ok');
-  }catch(e){setSync(e.needLogin?'out':'err',e.message)}
-  PUSHING=false;
+    const st0=S.updated,payload=JSON.parse(JSON.stringify(S));
+    const r=await SB.from(CONFIG.TABLE).update({data:payload,rev:REV+1}).eq('key',CONFIG.DOC).eq('rev',REV).select('rev');
+    if(r.error)throw r.error;
+    if(!r.data||!r.data.length)retry=true;   // another device saved first
+    else{REV=r.data[0].rev;if(S.updated===st0){setDirty(false);setSync('ok')}else{setSync('pend');clearTimeout(PUSH_T);PUSH_T=setTimeout(()=>cloudPush(),500)}}
+  }catch(e){setSync('err',sbFail(e))}
+  finally{PUSHING=false}
+  if(retry){if(depth<3)await cloudPull(true,depth+1);else setSync('err','Changed on another device – tap to retry')}
 }
+function cloudNow(){if(!USER){showGate('');return}if(!READY){cloudPull(true);return}isDirty()?cloudPush():cloudPull(false)}
+window.addEventListener('online',()=>{if(USER)cloudNow()});
+document.addEventListener('visibilitychange',()=>{if(!USER)return;if(!READY){if(document.visibilityState==='visible')cloudPull(true);return}if(document.visibilityState==='visible')cloudPull(false);else if(isDirty())cloudPush()});
 let CTEST='';
 async function cloudTest(){
-  const out=[];const log=m=>{out.push(m);CTEST=out.join('\n');const c=$('#cloudbox');if(c&&TAB==='set')c.innerHTML=cloudCardInner()};
-  log('Page: '+location.href);log('Client ID set: '+(cid()?'yes':'NO'));log('Sign-in library loaded: '+(window.msal?'yes':'NO'));log('Signed in as: '+(ACC?ACC.username:'NOT SIGNED IN'));
-  if(!ACC){log('→ Tap "Sign in with Microsoft" first.');return}
-  try{await token();log('Access token: OK')}catch(e){log('Access token: FAILED – '+e.message);return}
+  const out=[];const log=m=>{out.push(m);CTEST=out.join('\n');drawBox()};
+  log('Page: '+location.href);log('Database library loaded: '+(window.supabase?'yes':'NO'));log('Signed in as: '+(USER?USER.email:'NOT SIGNED IN'));
+  if(!USER)return;
   try{
-    const m=await gfetch(GP());log('Find file ('+CONFIG.FOLDER+'/'+CONFIG.FILE+'): HTTP '+m.status);
-    if(m.ok){
-      const j=await m.json();log('File found: '+j.name+', '+j.size+' bytes, modified '+j.lastModifiedDateTime);
-      const u=j['@microsoft.graph.downloadUrl'];
-      try{const d=await fetch(u);log('Direct download link: HTTP '+d.status)}catch(e){log('Direct download link: blocked ('+e.message+') – app falls back to Graph')}
-      try{const d=await gfetch(GP()+':/content');log('Graph download: HTTP '+d.status);const R=await d.json();log('File contains '+(R.readings||[]).length+' readings, '+(R.doses||[]).length+' doses')}catch(e){log('Graph download: FAILED ('+e.message+')')}
-    }else log((await m.text()).slice(0,300));
-  }catch(e){log('Lookup FAILED – '+e.message)}
-  log('This device holds '+S.readings.length+' readings; unsynced changes: '+(isDirty()?'yes':'no'));
+    const r=await SB.from(CONFIG.TABLE).select('data,rev,updated_at').eq('key',CONFIG.DOC).maybeSingle();
+    if(r.error)throw r.error;
+    if(!r.data)log('Database: no reef record yet');
+    else log('Database record: revision '+r.data.rev+', saved '+r.data.updated_at+'\n  contains '+counts(r.data.data||{}));
+  }catch(e){log('Database read FAILED – '+sbFail(e))}
+  log('This device holds '+counts(S)+'; unsaved changes: '+(isDirty()?'yes':'no'));
 }
-function cloudNow(){if(!ACC){cloudLogin();return}isDirty()?cloudPush():cloudPull(false)}
-async function cloudLogin(){
-  if(!MS){await cloudInit();if(!MS)return}
+
+/* ----- first run: nothing is ever added to the database until you choose ----- */
+function showFirstRun(msg){
+  const g=$('#gatebox');$('#gate').classList.add('on');
+  const has=S.readings.length||S.doses.length||S.wc.length;
+  g.innerHTML=`<h2>Set up your reef data</h2><p>The database has no reef data yet. Nothing is added until you choose. Signed in as <b>${esc(USER?USER.email:'')}</b>.</p>
+  <div class="fr"><button class="btn" ${has?'':'disabled'} onclick="frUse()">Use the data on this device</button><div class="note">${esc(counts(S))}</div></div>
+  <div class="fr"><button class="btn" onclick="frOneDrive()">Copy from the old OneDrive file</button><div class="note">${esc(FOLDER())}/${esc(CONFIG.OLDFILE)}. Asks you to sign in to Microsoft once. The file is not changed.</div></div>
+  <div class="fr"><label class="btn sec" style="display:inline-block;cursor:pointer">Import a backup file…<input type="file" accept=".json,.gz,application/json" style="display:none" onchange="frFile(this.files[0])"></label></div>
+  <div class="fr"><button class="btn sec" onclick="frEmpty()">Start empty</button></div>
+  <p class="gerr" ${msg?'':'style="display:none"'}>${esc(msg||'')}</p>
+  <p class="note"><a href="#" onclick="cloudLogout();return false">Sign out</a></p>`;
+}
+async function frCreate(ns,label){
+  if(!confirm(`${label}\n\n${counts(ns)}\n\nAdd this to the database?`))return;
+  try{localStorage.setItem(LS+'.pre-supabase',localStorage.getItem(LS)||'')}catch(e){}
   try{
-    Object.keys(localStorage).filter(k=>/interaction\.status/i.test(k)).forEach(k=>localStorage.removeItem(k));
-    setSync('busy');
-    if(IN_FRAME){
-      // Microsoft refuses redirects inside an iframe, so use the pop-up sign-in instead
-      toast('Opening Microsoft sign-in window…');
-      const r=ACC?await MS.acquireTokenPopup({scopes:CONFIG.SCOPES,account:ACC}):await MS.loginPopup({scopes:CONFIG.SCOPES,prompt:'select_account'});
-      ACC=(r&&r.account)||ACC;MS.setActiveAccount(ACC);await cloudPull(true);
-    }else{
-      toast('Opening Microsoft sign-in…');
-      if(ACC)await MS.acquireTokenRedirect({scopes:CONFIG.SCOPES,account:ACC});
-      else await MS.loginRedirect({scopes:CONFIG.SCOPES,prompt:'select_account'});
+    S=normState(ns);S.updated=Date.now();saveLocal();
+    const r=await SB.from(CONFIG.TABLE).insert({key:CONFIG.DOC,data:S,rev:1});
+    if(r.error){if(r.error.code==='23505'){toast('Reef data already exists – loading it');await cloudPull(true);return}throw r.error}
+    REV=1;READY=true;setDirty(false);hideGate();setSync('ok');show('dash');toast('Reef data saved to the database');
+  }catch(e){showFirstRun(sbFail(e))}
+}
+const frUse=()=>frCreate(S,'Use the data on this device.');
+const frEmpty=()=>frCreate({},'Start with no data.');
+async function frFile(f){
+  if(!f)return;
+  try{frCreate(await readBackup(f),'Import '+f.name+'.')}catch(e){showFirstRun(e.message)}
+}
+async function frOneDrive(){
+  try{
+    if(!(await odToken())){try{sessionStorage.setItem(MSRET_KEY,'first')}catch(e){}await msSignIn();return}
+    const txt=await gread(FOLDER()+'/'+CONFIG.OLDFILE);
+    if(!txt)throw new Error('The file '+FOLDER()+'/'+CONFIG.OLDFILE+' was not found in OneDrive.');
+    const R=JSON.parse(txt);if(!Array.isArray(R.readings))throw new Error('That file does not look like reef tracker data.');
+    frCreate(R,'Copy the old OneDrive file.');
+  }catch(e){showFirstRun(e.message)}
+}
+
+/* ----- restore from a backup file (adds what is missing; never removes anything) ----- */
+async function readBackup(f){
+  const bytes=new Uint8Array(await f.arrayBuffer());
+  const text=(bytes[0]===0x1f&&bytes[1]===0x8b)?await gunzipBytes(bytes):new TextDecoder().decode(bytes);
+  let j;try{j=JSON.parse(text)}catch(e){throw new Error('That file could not be read as a backup.')}
+  const R=(j&&Array.isArray(j.docs)&&j.docs[0]&&j.docs[0].data)?j.docs[0].data:j;
+  if(!R||!Array.isArray(R.readings))throw new Error('That is not a Reef Tracker backup file.');
+  return R;
+}
+async function importAll(f){
+  if(!f)return;
+  try{
+    const R=await readBackup(f);
+    const have=new Set([...S.readings,...S.doses,...S.wc].map(x=>x.id));
+    const add={readings:(R.readings||[]).filter(x=>!have.has(x.id)),doses:(R.doses||[]).filter(x=>!have.has(x.id)),wc:(R.wc||[]).filter(x=>!have.has(x.id))};
+    if(!add.readings.length&&!add.doses.length&&!add.wc.length)return toast('Nothing to add – everything in that file is already here');
+    if(!confirm(`Add what is missing from this backup?\n\n${counts(add)}\n\nNothing already here is changed or removed.`))return;
+    const ids=new Set([...add.readings,...add.doses,...add.wc].map(x=>x.id));
+    S.del=(S.del||[]).filter(i=>!ids.has(i));
+    ['readings','doses','wc'].forEach(a=>S[a].push(...add[a]));
+    save();toast('Backup restored');show('set');
+  }catch(e){toast(e.message||'That file is not a valid backup')}
+}
+
+/* ----- OneDrive: backups only. Microsoft sign-in happens only when you press its button ----- */
+const getHint=()=>{try{return localStorage.getItem(HINT_KEY)||''}catch(e){return ''}};
+const setHint=v=>{try{v?localStorage.setItem(HINT_KEY,v):localStorage.removeItem(HINT_KEY)}catch(e){}};
+function loadScript(src){return new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>no(new Error('Could not load the Microsoft sign-in library. Check your connection.'));document.head.appendChild(s)})}
+async function getMsal(){
+  if(MSI)return MSI;
+  if(!window.msal)await loadScript(CONFIG.MSAL_SRC);
+  const m=new msal.PublicClientApplication({auth:{clientId:CONFIG.CLIENT_ID,authority:'https://login.microsoftonline.com/consumers',redirectUri:REDIR,navigateToLoginRequestUrl:false},cache:{cacheLocation:'localStorage'}});
+  await m.initialize();MSI=m;return m;
+}
+const clearStuck=()=>{[sessionStorage,localStorage].forEach(st=>{try{Object.keys(st).filter(k=>/interaction\.status/i.test(k)).forEach(k=>st.removeItem(k))}catch(e){}})};
+async function odToken(){
+  try{
+    const m=await getMsal();
+    if(!MSACC){const a=m.getAllAccounts();if(!a.length)return false;MSACC=a[0];try{m.setActiveAccount(MSACC)}catch(e){}}
+    MSTOK=(await m.acquireTokenSilent({scopes:CONFIG.SCOPES,account:MSACC})).accessToken;return true;
+  }catch(e){console.warn('OneDrive token not available:',e&&(e.errorCode||e.message));return false}
+}
+async function msSignIn(){
+  try{
+    const m=await getMsal();clearStuck();
+    const req={scopes:CONFIG.SCOPES,redirectUri:REDIR};const h=getHint();if(h)req.loginHint=h;
+    if(IN_FRAME){const r=await m.loginPopup(req);MSACC=r.account;MSTOK=r.accessToken;setHint(MSACC.username);bk('Signed in to OneDrive as '+MSACC.username+'.');if(!READY&&USER)showFirstRun('Microsoft sign-in done. Press "Copy from the old OneDrive file" again.');return}
+    await m.loginRedirect(req);
+  }catch(e){
+    clearStuck();const c=e&&e.errorCode;if(c==='user_cancelled')return;
+    const msg=(c==='popup_window_error'||c==='empty_window_error')?'Your browser blocked the sign-in window. Allow pop-ups for this site, or use "Open full page" and sign in there.':'Microsoft sign-in failed: '+((e&&(e.errorCode||e.message))||'unknown error');
+    bk(msg);toast(msg,8000);
+  }
+}
+async function finishMsReturn(){
+  let flag='';try{flag=sessionStorage.getItem(MSRET_KEY)||'';sessionStorage.removeItem(MSRET_KEY)}catch(e){}
+  try{
+    const m=await getMsal();const r=await m.handleRedirectPromise();clearStuck();
+    if(r&&r.account){MSACC=r.account;MSTOK=r.accessToken;setHint(MSACC.username);bk('Signed in to OneDrive as '+MSACC.username+'.')}
+  }catch(e){clearStuck();bk('OneDrive sign-in failed: '+(e.errorCode||e.message||'unknown error'))}
+  if(flag==='first'&&USER&&!READY)showFirstRun(MSACC?'Microsoft sign-in done. Press "Copy from the old OneDrive file" again.':'');
+  else if(flag){show('set')}
+}
+async function gr(path,opt={}){
+  opt.headers={Authorization:'Bearer '+MSTOK,...(opt.headers||{})};
+  const r=await fetch(path.startsWith('http')?path:'https://graph.microsoft.com/v1.0'+path,opt);
+  if(!r.ok){const b=await r.text().catch(()=>'');const e=new Error('OneDrive '+r.status+': '+b.slice(0,160));e.status=r.status;throw e}
+  return r;
+}
+const gexists=async p=>{try{await gr('/me/drive/root:/'+encPath(p));return true}catch(e){if(e.status===404)return false;throw e}};
+async function gread(p){try{return await (await gr('/me/drive/root:/'+encPath(p)+':/content')).text()}catch(e){if(e.status===404)return '';throw e}}
+const gwrite=(p,body,type)=>gr('/me/drive/root:/'+encPath(p)+':/content',{method:'PUT',headers:{'Content-Type':type},body});
+async function glist(folder){
+  const map={};let url='/me/drive/root:/'+encPath(folder)+':/children?$top=200';
+  try{while(url){const j=await (await gr(url)).json();(j.value||[]).forEach(x=>{if(!x.folder)map[x.name]=x.size});url=j['@odata.nextLink']||''}}catch(e){if(e.status!==404)throw e}
+  return map;
+}
+// Never creates folders above the tool's own folder: only "Reef Tracker" and its "Backup" folder can be created.
+async function ensureBackupFolder(){
+  const base=FOLDER(),segs=base.split('/');
+  if(segs.length<2)throw new Error('The OneDrive folder must be inside another folder (for example marc.kirsten/Browser Tools/Reef Tracker). Check the folder name below.');
+  const above=segs.slice(0,-1).join('/');
+  if(!(await gexists(above)))throw new Error('OneDrive folder "'+above+'" was not found, so nothing was saved and no folders were created. Check the folder name below.');
+  for(const p of [base,base+'/Backup'])if(!(await gexists(p))){
+    const i=p.lastIndexOf('/');
+    await gr('/me/drive/root:/'+encPath(p.slice(0,i))+':/children',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:p.slice(i+1),folder:{},'@microsoft.graph.conflictBehavior':'fail'})});
+  }
+}
+async function gzipText(t){const cs=new CompressionStream('gzip'),w=cs.writable.getWriter();w.write(new TextEncoder().encode(t));w.close();return new Uint8Array(await new Response(cs.readable).arrayBuffer())}
+async function gunzipBytes(b){const ds=new DecompressionStream('gzip'),w=ds.writable.getWriter();w.write(b);w.close();return new TextDecoder().decode(await new Response(ds.readable).arrayBuffer())}
+const p2=n=>(n<10?'0':'')+n;
+const stamp=()=>{const d=new Date();return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate())+'_'+p2(d.getHours())+p2(d.getMinutes())+p2(d.getSeconds())};
+function bk(t){BKLOG.push(t);drawBox()}
+async function runBackup(){
+  if(BUSY)return;BUSY=true;BKLOG.length=0;drawBox();
+  try{
+    if(!USER)throw new Error('Sign in first.');
+    if(!(await odToken()))throw new Error('The OneDrive sign-in has lapsed. Press "Sign in with Microsoft", then try again.');
+    bk('Reading the database…');
+    const r=await SB.from(CONFIG.TABLE).select('*').order('key');
+    if(r.error)throw r.error;
+    if(!r.data||r.data.length!==1)throw new Error('Expected 1 reef record but found '+(r.data?r.data.length:0)+'.');
+    const d=r.data[0].data||{};
+    const summary={readings:(d.readings||[]).length,doses:(d.doses||[]).length,wc:(d.wc||[]).length};
+    if(!summary.readings&&!summary.doses&&!summary.wc)throw new Error('The database record is empty, so nothing was backed up.');
+    const text=JSON.stringify({app:'reef-test-tracker',version:1,source:'backup button',made:new Date().toISOString(),counts:{docs:1},summary,docs:r.data});
+    let bytes,ext='.json.gz',type='application/gzip';
+    if(window.CompressionStream&&window.DecompressionStream){bytes=await gzipText(text);if((await gunzipBytes(bytes))!==text)throw new Error('The data file did not read back correctly, so nothing was saved.')}
+    else{bytes=new TextEncoder().encode(text);ext='.json';type='application/json'}
+    const fname='reef-backup-'+stamp()+ext,dir=FOLDER()+'/Backup';
+    bk('Saving '+fname+'…');
+    await ensureBackupFolder();
+    await gwrite(dir+'/'+fname,bytes,type);
+    const listed=await glist(dir);
+    if(listed[fname]!==bytes.length)throw new Error('OneDrive does not show the data file at the expected size.');
+    bk('Saved '+fname+': '+counts(d)+'.');
+    const rows=[['datetime','parameter','symbol','value','unit','method','kit_or_provider','sample','note']];
+    [...(d.readings||[])].sort((a,b)=>a.ts-b.ts).forEach(x=>{const pr=PM[x.p]||{n:x.p,u:''};rows.push([new Date(x.ts).toISOString(),pr.n,x.p,x.v,pr.u,MN[x.m]||x.m,x.dev||'',x.sample||'',x.note||''])});
+    await gwrite(dir+'/reef-results-latest.csv',rows.map(q=>q.map(c=>`"${String(c).replace(/"/g,'""')}"`).join(',')).join('\r\n'),'text/csv');
+    bk('Updated reef-results-latest.csv (spreadsheet copy).');
+    bk('Backup complete.');
+    try{localStorage.setItem(LASTBK_KEY,new Date().toISOString())}catch(e){}
+  }catch(e){console.error(e);bk('BACKUP PROBLEM: '+(e.message||e))}
+  BUSY=false;drawBox();
+}
+async function copyOldOneDrive(){
+  if(BUSY)return;BUSY=true;BKLOG.length=0;drawBox();
+  try{
+    if(!(await odToken()))throw new Error('Press "Sign in with Microsoft" first, then try again.');
+    const txt=await gread(FOLDER()+'/'+CONFIG.OLDFILE);
+    if(!txt)throw new Error('The file '+FOLDER()+'/'+CONFIG.OLDFILE+' was not found.');
+    const R=JSON.parse(txt);if(!Array.isArray(R.readings))throw new Error('That file does not look like reef tracker data.');
+    const have=new Set([...S.readings,...S.doses,...S.wc].map(x=>x.id));
+    const add={readings:(R.readings||[]).filter(x=>!have.has(x.id)),doses:(R.doses||[]).filter(x=>!have.has(x.id)),wc:(R.wc||[]).filter(x=>!have.has(x.id))};
+    if(!add.readings.length&&!add.doses.length&&!add.wc.length){bk('Nothing to add – everything in the old file is already here.')}
+    else if(confirm(`Add what is missing from the old OneDrive file?\n\n${counts(add)}\n\nNothing already here is changed or removed.`)){
+      const ids=new Set([...add.readings,...add.doses,...add.wc].map(x=>x.id));S.del=(S.del||[]).filter(i=>!ids.has(i));
+      ['readings','doses','wc'].forEach(a=>S[a].push(...add[a]));save();bk('Added '+counts(add)+'.');
     }
-  }catch(e){setSync('err',(e.errorCode?e.errorCode+': ':'')+(e.errorMessage||e.message)+(IN_FRAME?' – if a pop-up was blocked, use “Open full page”':''))}
-}
-window.addEventListener('unhandledrejection',e=>{const r=e.reason||{};if(MS||cid())setSync('err',(r.errorCode?r.errorCode+': ':'')+(r.errorMessage||r.message||'unknown error'))});
-function cloudLogout(){if(MS&&ACC)MS.logoutRedirect({account:ACC,postLogoutRedirectUri:REDIR})}
-async function cloudInit(){
-  if(window.name&&window.name.indexOf('msal.')===0)return;   // this is the sign-in pop-up window itself
-  if(!cid()){setSync('off');return}
-  if(!window.msal){setSync('err','Microsoft sign-in library did not load');return}
-  try{
-    MS=new msal.PublicClientApplication({auth:{clientId:cid(),authority:'https://login.microsoftonline.com/consumers',redirectUri:REDIR,navigateToLoginRequestUrl:false},cache:{cacheLocation:'localStorage'}});
-    if(MS.initialize)await MS.initialize();
-    const r=await MS.handleRedirectPromise();
-    ACC=(r&&r.account)||MS.getAllAccounts()[0]||null;
-    if(!ACC){setSync('out');return}
-    MS.setActiveAccount(ACC);await cloudPull(true);
-  }catch(e){setSync(e.needLogin?'out':'err',e.message)}
-}
-window.addEventListener('online',()=>{if(ACC)cloudNow()});
-document.addEventListener('visibilitychange',()=>{if(!ACC)return;if(document.visibilityState==='visible')cloudPull(false);else if(isDirty())cloudPush()});
-function cloudCardInner(){
-  const hard=!!CONFIG.CLIENT_ID,st={off:'Not set up',err:'Problem: '+SYNC.msg,busy:'Syncing…',ok:'Synced '+(SYNC.t?new Date(SYNC.t).toLocaleTimeString('en-AU'):''),out:'Not signed in',pend:'Saving…'}[SYNC.s];
-  return `<h2>OneDrive sync</h2>
-  <p>Status: <b>${esc(st)}</b>${ACC?` · ${esc(ACC.username||'')}`:''}</p>
-  ${IN_FRAME?`<p class="note">This page is open inside another page (a frame). Sign-in uses a pop-up window there. If it doesn't work, <a href="${esc(REDIR)}" target="_blank" rel="noopener">open the tracker in its own tab</a> and sign in there.</p>`:''}
-  ${hard?'':`<div class="row"><label>Azure Application (client) ID<input id="cl_id" style="width:320px" value="${esc(localStorage.getItem('reefClientId')||'')}" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"></label><button class="btn" onclick="saveClientId()">Save &amp; reload</button></div>`}
-  <div class="row">${MS&&!ACC?'<button class="btn" onclick="cloudLogin()">Sign in with Microsoft</button>':''}${ACC?'<button class="btn sec" onclick="cloudNow()">Sync now</button><button class="btn sec" onclick="cloudTest()">Test connection</button><button class="btn sec" onclick="cloudLogout()">Sign out</button>':''}</div>
-  ${CTEST?`<pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;margin:8px 0">${esc(CTEST)}</pre>`:''}
-  <div class="row"><label>OneDrive folder (path inside your OneDrive)<input id="cl_folder" style="width:340px" value="${esc(FOLDER())}"></label><button class="btn sec" onclick="saveFolder()">Save folder &amp; re-sync</button></div>
-  <p class="note">The folder you enter must already exist except for its last part: if an upper folder is missing, nothing is created and an error is shown instead.</p>
-  <p class="note">Saved at: <b>${SYNC.loc?'OneDrive\\'+esc(SYNC.loc.replace(/\//g,'\\')):'(not saved yet)'}</b> &nbsp;·&nbsp; App version: ${esc(APP_VER)}</p>
-  <p class="note">Redirect URI to register in Azure (Single-page application): <b>${esc(REDIR)}</b></p>
-  <p class="note"><b>iPhone:</b> open this page in Safari, tap Share → Add to Home Screen, then open it from the new icon and sign in there (the home-screen app keeps its own sign-in). After that, results you add on the phone save to OneDrive within seconds and appear on your PC when you open or return to the page.</p>`;
+  }catch(e){bk('PROBLEM: '+(e.message||e))}
+  BUSY=false;drawBox();
 }
 function saveFolder(){
   const v=$('#cl_folder').value.trim().replace(/\\/g,'/').replace(/^\/+|\/+$/g,'');
   if(!v||v===CONFIG.FOLDER)localStorage.removeItem('reefFolder');else localStorage.setItem('reefFolder',v);
-  ETAG=null;SYNC.loc='';toast('Folder saved');if(ACC)cloudPull(true);else drawSync();
+  toast('Folder saved');drawBox();
 }
-function saveClientId(){const v=$('#cl_id').value.trim();if(v)localStorage.setItem('reefClientId',v);else localStorage.removeItem('reefClientId');location.reload()}
+function cloudCardInner(){
+  const st={off:'Not signed in',err:'Problem: '+SYNC.msg,busy:'Syncing…',ok:'Saved '+(SYNC.t?new Date(SYNC.t).toLocaleTimeString('en-AU'):''),out:'Not signed in',pend:'Saving…'}[SYNC.s];
+  let last='';try{last=localStorage.getItem(LASTBK_KEY)||''}catch(e){}
+  return `<h2>Cloud (Supabase)</h2>
+  <p>Status: <b>${esc(st)}</b>${USER?` · ${esc(USER.email||'')}`:''}</p>
+  <p class="note">Your data lives in the Supabase database and is cached in this browser. The database keeps the first version of each day for 30 days.</p>
+  <div class="row">${USER?'<button class="btn sec" onclick="cloudNow()">Sync now</button><button class="btn sec" onclick="cloudTest()">Test connection</button><button class="btn sec" onclick="cloudLogout()">Sign out</button>':'<button class="btn" onclick="showGate(\'\')">Sign in</button>'}</div>
+  ${CTEST?`<pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;margin:8px 0">${esc(CTEST)}</pre>`:''}
+  <h3>Backup to OneDrive</h3>
+  <p>OneDrive: <b>${MSACC?'signed in as '+esc(MSACC.username||''):'not signed in'}</b></p>
+  <div class="row">${MSACC?'':'<button class="btn" onclick="msSignIn()">Sign in with Microsoft</button>'}<button class="btn" ${BUSY||!USER||!READY?'disabled':''} onclick="runBackup()">Back up to OneDrive</button><button class="btn sec" ${BUSY||!READY?'disabled':''} onclick="copyOldOneDrive()">Add from old OneDrive file</button></div>
+  ${BKLOG.length?`<pre style="white-space:pre-wrap;font-size:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;margin:8px 0">${esc(BKLOG.join('\n'))}</pre>`:''}
+  <p class="note">${last?'Last backup from this browser: '+esc(new Date(last).toLocaleString('en-AU')):'No backup made from this browser yet.'} The Windows script also backs up every day at 19:00.</p>
+  <div class="row"><label>OneDrive folder (path inside your OneDrive)<input id="cl_folder" style="width:340px" value="${esc(FOLDER())}"></label><button class="btn sec" onclick="saveFolder()">Save folder</button></div>
+  <p class="note">Backups go to <b>${esc(FOLDER().replace(/\//g,'\\'))}\\Backup</b>. Folders above the last one are never created: if one is missing, nothing is saved and an error is shown.</p>
+  <p class="note">App version: ${esc(APP_VER)} &nbsp;·&nbsp; Azure redirect URI (backup sign-in only): <b>${esc(REDIR)}</b></p>`;
+}
+async function cloudInit(){
+  if(window.name&&window.name.indexOf('msal.')===0)return;   // this is a Microsoft sign-in pop-up window itself
+  if(IN_FRAME&&/[#&?](code|error|state)=/.test(location.hash))return;
+  if(!window.supabase){$('#gatebox').innerHTML='<h2>Reef Test Tracker</h2><p class="gerr">The database library did not load. Check your connection and reload.</p>';return}
+  try{SB=window.supabase.createClient(CONFIG.SB_URL,CONFIG.SB_KEY,{auth:{storageKey:CONFIG.AUTH_KEY,persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}})}
+  catch(e){$('#gatebox').innerHTML='<h2>Reef Test Tracker</h2><p class="gerr">'+esc(sbFail(e))+'</p>';return}
+  SB.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT'&&USER){USER=null;READY=false;REV=0;setSync('off');showGate('')}});
+  let returning=/[#&?](code|error)=/.test(location.hash);try{if(sessionStorage.getItem(MSRET_KEY))returning=true}catch(e){}
+  try{
+    const s=await SB.auth.getSession();
+    if(s.data&&s.data.session){USER=s.data.session.user;await cloudPull(true)}
+    else showGate('');
+  }catch(e){showGate(sbFail(e))}
+  if(returning)await finishMsReturn();
+}
 
 /* ================= ranges / data access ================= */
 const rng=k=>({...PM[k],...(S.settings.ranges[k]||{})});
@@ -1053,9 +1239,9 @@ function renderSet(){
   h+='</table></div></div>';
   h+=`<div class="card" id="cloudbox">${cloudCardInner()}</div>`;
   h+=`<div class="card"><h2>Data</h2><div class="row"><button class="btn" onclick="exportAll()">Export backup (JSON)</button>
-  <label><span>Restore backup</span><input type="file" accept=".json,application/json" onchange="importAll(this.files[0])"></label>
+  <label><span>Restore backup (adds what is missing)</span><input type="file" accept=".json,.gz,application/json" onchange="importAll(this.files[0])"></label>
   <button class="btn sec" onclick="exportCSV()">Export results CSV</button><button class="btn del" onclick="wipe()">Delete all data</button></div>
-  <p class="note">With OneDrive sync on, your data lives in the OneDrive file and is cached in this browser. Export a backup now and then. ${S.readings.length} readings · ${S.doses.length} dose entries.</p></div>`;
+  <p class="note">Your data lives in the Supabase database and is cached in this browser. Back up to OneDrive from the Cloud card above. ${S.readings.length} readings · ${S.doses.length} dose entries.</p></div>`;
   $('#tab-set').innerHTML=h;
   if(EDIT)renderProdEditor();
 }
@@ -1107,7 +1293,6 @@ function saveProd(){
   EDIT=null;save();toast('Product saved');renderSet();
 }
 function exportAll(){dl('reef-tracker-backup-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify(S,null,1),'application/json')}
-function importAll(f){if(!f)return;const r=new FileReader();r.onload=()=>{try{const j=JSON.parse(r.result);if(!j.readings||!j.settings)throw 0;if(!confirm('Replace ALL current data with this backup?'))return;S={...S,...j};S.del=S.del||[];S.wc=S.wc||[];S.settings={...DEF_SETTINGS(),...j.settings};save();toast('Backup restored');show('set')}catch(e){toast('That file is not a valid backup')}};r.readAsText(f)}
 function wipe(){if(!confirm('Delete ALL readings, doses and settings?'))return;if(!confirm('Really delete everything? This cannot be undone.'))return;const ids=[...S.readings,...S.doses,...S.wc].map(x=>x.id);S={readings:[],doses:[],wc:[],settings:DEF_SETTINGS(),del:[...S.del,...ids],updated:0};save();show('dash')}
 
 /* ================= start ================= */
